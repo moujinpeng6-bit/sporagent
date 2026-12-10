@@ -22,6 +22,26 @@ sporagent search "有 H&E 的乳腺癌成像质谱队列" --modality IMC --with-
 
 [SPORA 官方下载与目录](https://spora.bioimagearchive.org/bioimage-archive/projects/spora/dataset)
 
+## 按切片批量处理
+
+```powershell
+sporagent batch phillips2021immune --paired-only --limit 2 --plan-only --out outputs/phillips
+sporagent batch phillips2021immune --paired-only --limit 2 --cofactor 5 --out outputs/phillips
+```
+
+第一条查询队列和切片清单，输出 `plan.json`。第二条从 SPORA 公开存储下载两张切片需要的原件，核验同切片的图像和掩膜，生成归一化矩阵、叠图和 `index.html` 报告。`batch.json` 保留下载入口、SHA-256、网格和核验结果。`slices.csv` 可用于筛选或导入其他目录。重复运行会复用已校验的下载和输出。
+
+切片按队列编号、`tissue_id`、成像模态和像素尺寸去重。可用 `--accession` 或 `--tissue` 精确选择，两个参数均可重复。`--max-download-mib` 可限制本次新下载量。批处理的默认 arcsinh cofactor 是 5，可按实验要求覆盖。
+
+| 代码 | 核验条件 |
+| --- | --- |
+| `2` | 发布方把相同 `tissue_id` 的 H&E 和多重图像都标为 `exact`，两份可读图像的像素尺寸、物理比例和网格原点一致 |
+| `2?` | 有 H&E 或配准线索，仍缺可读图像、发布方明确声明或一致的坐标网格 |
+| `3`、`cell` | 同编号的细胞掩膜、实际测量通道和图像网格通过检查，逐细胞矩阵生成成功 |
+| `3?` | 缺少可核验的细胞掩膜、通道表或矩阵结果 |
+
+配对确认依据是发布方的配准声明和坐标网格检查。报告里的叠图供查看配准与分割；网格核验会记录缺项，已经获得的其他切片可以继续处理。
+
 ## 构建和归一化矩阵
 
 从官方目录下载目标队列，保留原目录名。从 `metadata/tissues.parquet` 取得对应 `tissue_id`，并选取同一像素尺寸的原图与细胞实例掩膜。

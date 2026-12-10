@@ -52,7 +52,7 @@ def channel_metadata(root, modality, tissue_id):
     return channels.loc[measured.astype(bool)].set_index("channel_name", drop=False), [channel_path, available_path], "explicit"
 
 
-def open_image(path, mpp):
+def image_grid(path, mpp):
     group = zarr.open_group(path, mode="r")
     attrs = group.attrs.asdict()
     multiscales = attrs.get("ome", attrs).get("multiscales", [])
@@ -69,16 +69,33 @@ def open_image(path, mpp):
     image = group[base]
     if image.ndim != 3 or image.dtype.kind not in "iuf":
         raise ValueError("The selected image must be a numeric channel-by-height-by-width array")
-    pixel_scale = np.ones(2)
-    scales = [item["scale"] for item in (*level.get("coordinateTransformations", []),
-                                        *metadata.get("coordinateTransformations", [])) if item["type"] == "scale"]
-    if scales and all(isinstance(axis, dict) and axis.get("unit") in {"micrometer", "micrometre"}
-                      for axis in metadata["axes"][1:]):
-        for scale in scales:
-            pixel_scale *= np.asarray(scale[1:], dtype=float)
-        if not np.allclose(pixel_scale, mpp, rtol=1e-6, atol=0):
-            raise ValueError("The OME-Zarr pixel size differs from the requested SPORA grid")
-    return image, base
+    operations = [*level.get("coordinateTransformations", []), *metadata.get("coordinateTransformations", [])]
+    pixel_scale, origin = np.ones(2), np.zeros(2)
+    calibrated = any(item["type"] == "scale" for item in operations) and all(
+        isinstance(axis, dict) and axis.get("unit") in {"micrometer", "micrometre"} for axis in metadata["axes"][1:])
+    supported = True
+    for item in operations:
+        kind = item["type"]
+        if kind not in {"scale", "translation"}:
+            supported = False
+            continue
+        vector = np.asarray(item[kind], dtype=float)
+        if vector.shape != (3,) or not np.isfinite(vector).all() or (kind == "scale" and np.any(vector <= 0)):
+            raise ValueError("Invalid coordinate transform in the OME-Zarr metadata")
+        if kind == "scale":
+            pixel_scale *= vector[1:]
+            origin *= vector[1:]
+        else:
+            origin += vector[1:]
+    if calibrated and supported and not np.allclose(pixel_scale, mpp, rtol=1e-6, atol=0):
+        raise ValueError("The OME-Zarr pixel size differs from the requested SPORA grid")
+    return image, {"level":base,"shape_yx":list(image.shape[1:]),"axes":axes,"scale_yx_um":pixel_scale.tolist(),
+                   "origin_yx_um":origin.tolist(),"calibrated":calibrated and supported}
+
+
+def open_image(path, mpp):
+    image, grid = image_grid(path, mpp)
+    return image, grid["level"]
 
 
 def instance_mask(root, resolution, tissue_id, mask_set):
@@ -158,7 +175,8 @@ def write_matrix(data, output):
         temporary.unlink(missing_ok=True)
 
 
-def build_matrix(root, tissue_id, modality, mpp, output, *, cofactor=None, catalog_record=None, mask_set=None):
+def build_matrix(root, tissue_id, modality, mpp, output, *, cofactor=None, catalog_record=None, mask_set=None,
+                 pairing_evidence=None):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", tissue_id) or modality not in MULTIPLEX:
         raise ValueError("Provide a tissue ID and a supported SPORA multiplex modality")
     if cofactor is not None and (not math.isfinite(cofactor) or cofactor <= 0):
@@ -170,7 +188,7 @@ def build_matrix(root, tissue_id, modality, mpp, output, *, cofactor=None, catal
     tissue_path = root / "metadata" / "tissues.parquet"
     tissues = pd.read_parquet(tissue_path)
     tissue_rows = tissues[tissues["tissue_id"].eq(tissue_id)]
-    selected = tissue_rows[tissue_rows["modality"].eq(modality)]
+    selected = tissue_rows.loc[tissue_rows["modality"].eq(modality), ["dataset", "tissue_id", "modality"]].drop_duplicates()
     if len(selected) != 1 or pd.isna(selected.iloc[0]["dataset"]) or selected.iloc[0]["dataset"] != root.name:
         raise ValueError("The dataset, tissue and modality do not uniquely match the tissue manifest")
     if catalog_record and catalog_record["dataset"] != root.name:
@@ -211,6 +229,8 @@ def build_matrix(root, tissue_id, modality, mpp, output, *, cofactor=None, catal
               "file_sha256":{path.relative_to(root).as_posix():source_hash(path) for path in inputs},"builder_version":__version__}
     if catalog_record:
         source["catalog_record"] = catalog_record
+    if pairing_evidence is not None:
+        data.uns["pairing_evidence_json"] = json.dumps(pairing_evidence, ensure_ascii=False)
     data.uns["source_record_json"] = json.dumps(source, ensure_ascii=False)
 
     if cofactor is not None:
